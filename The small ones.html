@@ -1,0 +1,1055 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The Small Ones</title>
+<style>
+body{margin:0;background:#07080d;color:#d9dbe6;font:16px/1.5 system-ui,sans-serif;overflow:hidden}
+#ui{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;padding:16px;text-align:center;background:rgba(5,6,10,.85)}
+h1{font:700 2.2rem Georgia,serif;margin:0;letter-spacing:.08em}
+button{font:inherit;font-weight:700;padding:14px 28px;border:0;border-radius:8px;background:#e0a84a;color:#140d02}
+button:disabled{opacity:.5}
+input{font:700 1.2rem monospace;padding:12px;text-transform:uppercase;text-align:center;border-radius:8px;border:0}
+#room{display:flex;gap:8px;flex-wrap:wrap;justify-content:center}
+p{max-width:34em;margin:0}
+</style>
+</head>
+<body>
+<div id="ui">
+  <h1>THE SMALL ONES</h1>
+  <p>Chapter 1: The Bedroom</p>
+  <div id="room">
+    <button id="host">Host a game</button>
+    <input id="code" maxlength="5" placeholder="CODE" autocapitalize="characters" size="6">
+    <button id="join">Join</button>
+  </div>
+  <p id="status">Playing alone. To play together, one person hosts and the others join.</p>
+  <button id="vr" disabled>Checking for a headset…</button>
+  <label><input type="checkbox" id="mic"> Voice chat on (The Caretaker can hear you too)</label>
+  <button id="flat">Look around without VR</button>
+  <p><small>Push off surfaces with your hands to move. Hold grip to climb. Right stick turns. Without VR: WASD to fly, drag to look.</small></p>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.min.js"></script>
+
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+
+<script id="physics">
+// Gorilla-style locomotion. Plain objects, no three.js, so it can be tested alone.
+const HAND_R = 0.07, BODY_R = 0.22, HEAD_R = 0.16, ARM = 1.15, GRAVITY = 9.8;
+const v = (x=0,y=0,z=0) => ({x,y,z});
+const add = (a,b) => v(a.x+b.x, a.y+b.y, a.z+b.z);
+const sub = (a,b) => v(a.x-b.x, a.y-b.y, a.z-b.z);
+const mul = (a,s) => v(a.x*s, a.y*s, a.z*s);
+const len = a => Math.hypot(a.x, a.y, a.z);
+const dot = (a,b) => a.x*b.x + a.y*b.y + a.z*b.z;
+
+// Sphere against axis-aligned box {min,max}. Returns push-out vector and normal, or null.
+function sphereBox(p, r, b) {
+  const q = v(Math.max(b.min.x, Math.min(p.x, b.max.x)), Math.max(b.min.y, Math.min(p.y, b.max.y)), Math.max(b.min.z, Math.min(p.z, b.max.z)));
+  const d = sub(p, q), L = len(d);
+  if (L >= r) return null;
+  if (L > 1e-6) { const n = mul(d, 1/L); return {push: mul(n, r - L), n}; }
+  let best = null;                       // centre is inside: leave by the nearest face
+  for (const a of ['x','y','z']) for (const s of [-1,1]) {
+    const depth = s < 0 ? p[a] - b.min[a] : b.max[a] - p[a];
+    if (!best || depth < best.depth) best = {depth, a, s};
+  }
+  const n = v(); n[best.a] = best.s;
+  return {push: mul(n, best.depth + r), n};
+}
+
+// Move a sphere from -> to in small steps; stop at first contact.
+function sweep(from, to, r, boxes) {
+  const d = sub(to, from), steps = Math.max(1, Math.ceil(len(d) / (r * 0.6)));
+  let p = {...from};
+  for (let i = 1; i <= steps; i++) {
+    p = add(from, mul(d, i / steps));
+    let n = null;
+    for (const b of boxes) { const h = sphereBox(p, r, b); if (h) { p = add(p, h.push); n = h.n; } }
+    if (n) return {p, n};
+  }
+  return {p, n: null};
+}
+
+function makeBody(pos) {
+  return { rig: {...pos}, vel: v(), hands: [0,1].map(() => ({pos: null, anchor: null, n: null, grip: false})) };
+}
+
+// head and locals are relative to the rig. grips are booleans. Returns hand slap speeds.
+function stepBody(S, head, locals, grips, dt, boxes) {
+  const before = {...S.rig}, moves = [], slaps = [0,0];
+  S.hands.forEach((h, i) => {
+    const hw = add(S.rig, head);
+    let off = sub(add(S.rig, locals[i]), hw);
+    if (len(off) > ARM) off = mul(off, ARM / len(off));
+    const target = add(hw, off);
+    if (!h.pos) h.pos = {...target};
+
+    if (h.anchor) {
+      const away = sub(target, h.anchor);
+      const lifted = !grips[i] && (dot(away, h.n) > 0.03 || len(away) > 0.6);
+      const letGo = h.grip && !grips[i];
+      if (lifted || letGo || len(away) > 1.3 || !boxes.includes(h.box)) h.anchor = null;
+    }
+    if (h.anchor) { moves.push(sub(h.anchor, target)); h.pos = {...h.anchor}; }
+    else {
+      let hit = sweep(h.pos, target, HAND_R, boxes);
+      // gripping near a surface catches hold of it
+      if (!hit.n && grips[i]) for (const b of boxes) { if (sphereBox(target, HAND_R + 0.08, b)) { hit = {p: target, n: v(0,1,0)}; break; } }
+      h.pos = hit.p;
+      if (hit.n) {
+        h.anchor = {...hit.p}; h.n = hit.n;
+        h.box = boxes.find(b => sphereBox(hit.p, HAND_R + 0.09, b));
+        slaps[i] = len(sub(target, hit.p)) / dt;
+        moves.push(sub(hit.p, target));
+      }
+    }
+    h.grip = grips[i];
+  });
+
+  if (moves.length) {
+    let m = moves.reduce(add, v());
+    m = mul(m, 1 / moves.length);
+    if (len(m) > 0.35) m = mul(m, 0.35 / len(m));
+    S.rig = add(S.rig, m);
+  } else {
+    S.vel.y -= GRAVITY * dt;
+    S.vel.x *= 1 - 0.3 * dt; S.vel.z *= 1 - 0.3 * dt;
+    if (len(S.vel) > 9) S.vel = mul(S.vel, 9 / len(S.vel));
+    S.rig = add(S.rig, mul(S.vel, dt));
+  }
+
+  // body and head stay out of geometry
+  let grounded = false;
+  for (let pass = 0; pass < 3; pass++) for (const [dy, r] of [[-0.35, BODY_R], [0, HEAD_R]]) for (const b of boxes) {
+    const p = add(S.rig, add(head, v(0, dy, 0)));
+    const h = sphereBox(p, r, b);
+    if (!h) continue;
+    S.rig = add(S.rig, h.push);
+    const into = dot(S.vel, h.n);
+    if (into < 0) S.vel = sub(S.vel, mul(h.n, into));
+    if (h.n.y > 0.7) grounded = true;
+  }
+
+  if (moves.length) {                    // remember push speed so letting go launches you
+    const now = mul(sub(S.rig, before), 1 / dt);
+    S.vel = add(mul(S.vel, 0.6), mul(now, 0.4 * 1.15));
+    if (len(S.vel) > 7) S.vel = mul(S.vel, 7 / len(S.vel));
+  } else if (grounded) { S.vel.x *= Math.max(0, 1 - 8 * dt); S.vel.z *= Math.max(0, 1 - 8 * dt); }
+  return slaps;
+}
+</script>
+
+<script id="game">
+const T = THREE;
+const renderer = new T.WebGLRenderer({antialias: true});
+renderer.setSize(innerWidth, innerHeight);
+renderer.xr.enabled = true;
+renderer.xr.setReferenceSpaceType('local-floor');
+document.body.appendChild(renderer.domElement);
+
+const scene = new T.Scene();
+scene.background = new T.Color(0x1b282b);
+scene.fog = new T.FogExp2(0x1b282b, 0.058);
+const camera = new T.PerspectiveCamera(75, innerWidth / innerHeight, 0.03, 80);
+const rig = new T.Group(); rig.add(camera); scene.add(rig);
+scene.add(new T.HemisphereLight(0x9fc0c4, 0x1c1712, 1.0));
+const moon = new T.DirectionalLight(0xd4ecf0, 1.7); moon.position.set(-3, 9, -9); scene.add(moon);
+const lamps = [[-7,3,6],[7,3,-8],[0,2,-20]].map(p => { const l = new T.PointLight(0xffa858, 6, 11); l.position.set(...p); scene.add(l); return l; });
+
+// ---------- world ----------
+const boxes = [];
+// grimy textures painted in code, tinted by each object's colour
+function texture(kind) {
+  const c = document.createElement('canvas'); c.width = c.height = 256;
+  const g = c.getContext('2d');
+  const grey = (l,a=1) => 'rgba('+l+','+l+','+l+','+a+')';
+  const rect = (x,y,w,h,l,a) => { g.fillStyle = grey(l,a); g.fillRect(x,y,w,h); };
+  const R = n => Math.random()*n;
+  rect(0,0,256,256,190);
+  for (let i = 0; i < 2600; i++) rect(R(256), R(256), 1+R(3), 1+R(3), 90+R(165)|0, 0.5);
+  if (kind === 'wood') for (let y = 0; y < 256; y += 64) { rect(0,y,256,3,40); rect((y*3+30)%240,y,3,64,50);
+    for (let i = 0; i < 40; i++) rect(R(230), y+6+R(54), 10+R(70), 1+R(2), 90+R(80)|0, 0.7); }
+  if (kind === 'cloth') for (let i = 0; i < 256; i += 6) { rect(i,0,2,256,110,0.35); rect(0,i,256,2,235,0.25); }
+  if (kind === 'wall') for (let i = 0; i < 26; i++) { const x = R(256), y = R(200);
+    rect(x, y, 2+R(9), 30+R(120), 60, 0.22); if (i < 9) rect(R(230), R(230), 8+R(30), 6+R(26), 235, 0.3); }
+  for (let i = 0; i < 22; i++) { const x = R(256), y = R(256), rad = 8+R(40), gr = g.createRadialGradient(x,y,0,x,y,rad);
+    gr.addColorStop(0, grey(20,0.4)); gr.addColorStop(1, grey(20,0)); g.fillStyle = gr; g.fillRect(x-rad,y-rad,rad*2,rad*2); }
+  g.strokeStyle = grey(35,0.6); g.lineWidth = 1;
+  for (let i = 0; i < 9; i++) { let x = R(256), y = R(256); g.beginPath(); g.moveTo(x,y);
+    for (let k = 0; k < 6; k++) g.lineTo(x += R(30)-15, y += R(24)); g.stroke(); }
+  const t = new T.CanvasTexture(c);
+  t.wrapS = t.wrapT = T.RepeatWrapping; t.colorSpace = T.SRGBColorSpace; t.anisotropy = 4;
+  return t;
+}
+const tex = {wood: texture('wood'), cloth: texture('cloth'), wall: texture('wall'), fur: texture('fur')};
+const KIND = {0x6b5c4c:'wood', 0x3d342d:'wood', 0x56646a:'wall', 0x55343a:'cloth', 0x8e8d84:'cloth', 0x2b2622:'wall'};
+const mats = {}, boxMats = {};
+const mat = c => mats[c] || (mats[c] = new T.MeshLambertMaterial({color: c, map: tex[KIND[c] || 'fur'], flatShading: true}));
+const boxMat = c => boxMats[c] || (boxMats[c] = new T.MeshLambertMaterial({color: c, map: tex[KIND[c] || 'fur'], vertexColors: true}));
+// box with textures at true scale and painted shading toward the bottom
+function boxGeo(sx,sy,sz) {
+  const g = new T.BoxGeometry(sx,sy,sz), uv = g.attributes.uv, pos = g.attributes.position;
+  const size = [[sz,sy],[sz,sy],[sx,sz],[sx,sz],[sx,sy],[sx,sy]], shade = [];
+  for (let i = 0; i < 24; i++) {
+    const f = size[i/4|0];
+    uv.setXY(i, uv.getX(i)*f[0]*0.4, uv.getY(i)*f[1]*0.4);
+    const k = pos.getY(i) < 0 ? 0.6 : 1; shade.push(k,k,k);
+  }
+  g.setAttribute('color', new T.Float32BufferAttribute(shade, 3));
+  return g;
+}
+function deco(cx,cy,cz, sx,sy,sz, color, parent = scene) {
+  const m = new T.Mesh(boxGeo(sx,sy,sz), boxMat(color));
+  m.position.set(cx,cy,cz); parent.add(m); return m;
+}
+// chunky low-poly ball
+function ball(x,y,z, rx,ry,rz, color, parent = scene) {
+  const m = new T.Mesh(new T.IcosahedronGeometry(1,1), mat(color));
+  m.scale.set(rx,ry,rz); m.position.set(x,y,z); parent.add(m); return m;
+}
+function solid(cx,cy,cz, sx,sy,sz, color) {
+  const b = {min: v(cx-sx/2, cy-sy/2, cz-sz/2), max: v(cx+sx/2, cy+sy/2, cz+sz/2), mesh: deco(cx,cy,cz,sx,sy,sz,color), surface: color === 0x2b2622 ? 'iron' : KIND[color]};
+  boxes.push(b); return b;
+}
+function moveBox(b, dx, dy, dz) {
+  for (const k of ['min','max']) { b[k].x += dx; b[k].y += dy; b[k].z += dz; }
+  b.mesh.position.x += dx; b.mesh.position.y += dy; b.mesh.position.z += dz;
+}
+function removeBox(b) { const i = boxes.indexOf(b); if (i >= 0) boxes.splice(i, 1); scene.remove(b.mesh); }
+
+const WOOD = 0x6b5c4c, DARK = 0x3d342d, CLOTH = 0x55343a, SHEET = 0x8e8d84, WALL = 0x56646a;
+// floor with a broken section between z=-1 and z=-5
+solid(0,-0.25, 5.5, 24,0.5,13, WOOD);
+solid(0,-0.25,-9.5, 24,0.5,9, WOOD);
+for (let x = -11; x < 12; x += 1.5) { deco(x,0.003,5.5, 0.04,0.005,13, DARK); deco(x,0.003,-9.5, 0.04,0.005,9, DARK); }
+// walls; back wall has a low opening at x=0
+solid(-12.25,4,-2, 0.5,10,28, WALL); solid(12.25,4,-2, 0.5,10,28, WALL);
+solid(0,4,12.25, 24,10,0.5, WALL);
+solid(-6.45,4,-14.25, 11.1,10,0.5, WALL); solid(6.45,4,-14.25, 11.1,10,0.5, WALL);
+solid(0,5.3,-14.25, 1.8,7.4,0.5, WALL);
+solid(0,9.25,-2, 24,0.5,28, 0x101220);
+// windows
+for (const z of [5,-9]) { deco(-11.98,4.5,z, 0.04,3.6,2.8, 0x9db4ff); deco(-11.94,4.5,z, 0.06,3.6,0.12, DARK);
+  deco(-11.9,4.5,z+1.7, 0.1,4.4,0.6, CLOTH); deco(-11.9,4.5,z-1.7, 0.1,4.4,0.6, CLOTH); }
+// start bed
+solid(0,1.75,8, 5,0.3,5, WOOD); deco(0,2.15,8, 4.8,0.5,4.8, SHEET);
+for (const x of [-2.3,2.3]) for (const z of [5.7,10.3]) solid(x,0.8,z, 0.35,1.6,0.35, DARK);
+deco(2.55,1.2,8, 0.1,1.0,4.6, CLOTH);
+// bedside table: drawers make steps
+solid(-6,1.15,6, 2.4,2.3,2.4, WOOD);
+solid(-4.55,0.3,6.6, 0.6,0.6,1.0, DARK); solid(-4.65,0.9,5.8, 0.4,0.3,1.0, DARK); solid(-4.65,1.6,5.1, 0.4,0.3,0.8, DARK);
+// cupboard
+solid(6,0.9,4, 1.8,1.8,1.4, DARK);
+const cupDoor = deco(5.07,0.9,4, 0.08,1.6,1.2, WOOD);
+deco(5.0,0.9,3.65, 0.08,0.18,0.18, 0xd8b040);
+// toys and teddies
+solid(-3,0.4,1.5, 0.8,0.8,0.8, 0x7a2f2f); solid(3,0.3,0.6, 0.6,0.6,0.6, 0x2f4f6a); solid(-7,0.5,0, 1,1,1, 0x3d5a34);
+function teddy(x,z) {
+  const F = 0x9a6a42;
+  solid(x,0.8,z, 1.4,1.6,1.1, F).mesh.visible = false; solid(x,2.05,z, 1,0.9,0.9, F).mesh.visible = false;
+  ball(x,0.85,z, 0.75,0.9,0.62, F); ball(x,2.1,z, 0.55,0.52,0.5, F); ball(x,1.95,z+0.45, 0.22,0.18,0.14, 0xd9b48a);
+  for (const s of [-1,1]) { ball(x+s*0.4,2.55,z, 0.2,0.2,0.14, F); ball(x+s*0.2,2.2,z+0.45, 0.08,0.08,0.05, 0x111111);
+    ball(x+s*0.75,1.1,z+0.15, 0.25,0.55,0.25, F); ball(x+s*0.45,0.25,z+0.55, 0.32,0.28,0.45, F); }
+}
+teddy(9,0.5); teddy(-9.5,-12);
+const drums = [[1.5,2.5],[-1.2,0.2],[4,-6.5],[-3,-11]].map(([x,z]) => {
+  const m = new T.Mesh(new T.CylinderGeometry(0.22,0.22,0.25,12), mat(0x9a7a2a)); m.position.set(x,0.125,z); scene.add(m);
+  for (const y of [-0.13,0.13]) { const lid = new T.Mesh(new T.CylinderGeometry(0.24,0.24,0.04,12), mat(0xd8503f)); lid.position.y = y; m.add(lid); }
+  return {m, x, z, cool: 0};
+});
+// rope posts
+solid(1.6,0.6,-0.8, 0.2,1.2,0.2, DARK); solid(1.6,0.6,-5.2, 0.2,1.2,0.2, DARK);
+const hook = new T.Mesh(new T.SphereGeometry(0.14,10,8), mat(0xd8b040)); hook.position.set(1.6,1.3,-0.8); scene.add(hook);
+// wardrobe: hollow, open front faces -x
+solid(8.9,2.5,-7.5, 0.2,5,3, DARK); solid(7.5,2.5,-6, 3,5,0.2, DARK); solid(7.5,2.5,-9, 3,5,0.2, DARK);
+solid(7.5,5,-7.5, 3,0.2,3, DARK); solid(6.1,2.5,-6.55, 0.15,5,0.9, WOOD); solid(6.1,2.5,-8.6, 0.15,5,0.7, WOOD);
+// low table to hide under
+solid(-6,1.25,-7.5, 3,0.2,2.4, WOOD);
+for (const x of [-7.3,-4.7]) for (const z of [-8.5,-6.5]) solid(x,0.6,z, 0.2,1.2,0.2, DARK);
+// the great bed spans the room: climb the blankets to cross
+solid(-6.5,1.1,-11.5, 11,2.2,2, CLOTH); solid(6.5,1.1,-11.5, 11,2.2,2, CLOTH);
+solid(0,0.9,-11.5, 2,1.8,2, DARK);
+solid(0,0.5,-10.25, 1.6,1.0,0.5, SHEET); solid(-3,0.6,-10.3, 1.4,1.2,0.4, SHEET);
+for (const x of [-5,4]) solid(x,2.5,-11.5, 1.6,0.6,1.2, SHEET);
+// hallway and stairs
+solid(0,-0.25,-16, 4,0.5,3, WOOD);
+for (let i = 0; i < 6; i++) solid(0, -0.55 - i*0.3, -17.75 - i*0.6, 4,0.5,0.62, i % 2 ? WOOD : DARK);
+solid(0,-2.3,-23, 4,0.5,3.6, WOOD);
+solid(-2.25,2,-19.6, 0.5,10,10.2, WALL); solid(2.25,2,-19.6, 0.5,10,10.2, WALL);
+solid(0,2,-24.9, 4,10,0.3, WALL);
+deco(0,-0.6,-24.7, 1.6,3,0.1, 0x7a5224); deco(0.5,-0.7,-24.6, 0.15,0.15,0.1, 0xffd060);
+// ceiling fan and clock
+const fan = new T.Group(); fan.position.set(0,8.3,-4); scene.add(fan);
+deco(0,0,0, 7,0.08,0.6, DARK, fan); deco(0,0,0, 0.6,0.08,7, DARK, fan);
+solid(-11.4,2,-3, 1,4,1.2, DARK); deco(-10.88,3.3,-3, 0.02,0.7,0.7, 0xc9c2a8);
+// checkpoints
+const checkpoints = [[0,8,0,9.5], [3,-6,3,-6], [0,-16,0,-16]].map(([x,z,sx,sz], i) => {
+  deco(x+0.9,0.35,z, 0.25,0.7,0.25, 0x555a60);
+  const lamp = new T.Mesh(new T.SphereGeometry(0.1,10,8), new T.MeshBasicMaterial({color: 0x551010}));
+  lamp.position.set(x+0.9,0.8,z); scene.add(lamp);
+  return {x, z, spawn: v(sx, 0.05 - 0.9, sz), lamp, on: i === 0};
+});
+// dust
+const dustGeo = new T.BufferGeometry();
+const dust = new Float32Array(900);
+for (let i = 0; i < 900; i += 3) { dust[i] = Math.random()*22-11; dust[i+1] = Math.random()*6; dust[i+2] = Math.random()*24-13; }
+dustGeo.setAttribute('position', new T.BufferAttribute(dust, 3));
+const dustPts = new T.Points(dustGeo, new T.PointsMaterial({color: 0xbcd8d8, size: 0.022})); scene.add(dustPts);
+
+// light shafts, barred windows, iron work, cables, rubble
+function glowTex(draw) {
+  const c = document.createElement('canvas'); c.width = c.height = 128; draw(c.getContext('2d'));
+  const t = new T.CanvasTexture(c); t.colorSpace = T.SRGBColorSpace; return t;
+}
+const shaftTex = glowTex(g => { const gr = g.createLinearGradient(0,0,0,128);
+  gr.addColorStop(0,'rgba(255,255,255,1)'); gr.addColorStop(1,'rgba(255,255,255,0)'); g.fillStyle = gr; g.fillRect(0,0,128,128); });
+const poolTex = glowTex(g => { g.shadowColor = '#fff'; g.shadowBlur = 14; g.fillStyle = '#fff';
+  for (const x of [22,52,82]) for (const y of [22,68]) g.fillRect(x,y,22,38); });
+const additive = (map, color, opacity) => new T.MeshBasicMaterial({map, color, opacity, transparent: true, blending: T.AdditiveBlending, depthWrite: false, side: T.DoubleSide, fog: false});
+function shaft(from, to, r0, r1, opacity) {
+  for (const [k,o] of [[1,opacity],[0.55,opacity]]) {
+    const d = sub(to, from), geo = new T.CylinderGeometry(r0*k, r1*k, len(d), 16, 1, true);
+    const m = new T.Mesh(geo, additive(shaftTex, 0xbfe4e8, o));
+    m.position.set((from.x+to.x)/2, (from.y+to.y)/2, (from.z+to.z)/2);
+    m.quaternion.setFromUnitVectors(new T.Vector3(0,1,0), new T.Vector3(-d.x,-d.y,-d.z).normalize());
+    scene.add(m);
+  }
+}
+function pool(x,z,w,d,opacity) {
+  const m = new T.Mesh(new T.PlaneGeometry(w,d), additive(poolTex, 0x9fc4c0, opacity));
+  m.rotation.x = -Math.PI/2; m.position.set(x,0.02,z); scene.add(m);
+}
+const bright = new T.MeshBasicMaterial({color: 0xdff6f4, fog: false});
+const iron = 0x2b2622;
+function barredWindow(x,y,z,w,h,turn) {
+  const g = new T.Group(); g.position.set(x,y,z); g.rotation.y = turn; scene.add(g);
+  g.add(new T.Mesh(new T.PlaneGeometry(w,h), bright));
+  const arch = new T.Mesh(new T.CircleGeometry(w/2, 16, 0, Math.PI), bright); arch.position.y = h/2; g.add(arch);
+  for (let i = 0; i <= 5; i++) deco(-w/2 + i*w/5, w/4, 0.05, 0.07, h + w/2, 0.05, iron, g);
+  for (let i = 0; i <= 3; i++) deco(0, -h/2 + i*h/3, 0.07, w+0.1, 0.09, 0.05, iron, g);
+}
+barredWindow(0,6,-13.96, 2.2,2.6, 0);
+for (const z of [5,-9]) barredWindow(-11.96,4.5,z, 2.2,2.8, Math.PI/2);
+shaft(v(0,7,-13.5), v(0,0,-4), 1.1, 3.2, 0.07);
+for (const z of [5,-9]) shaft(v(-11.8,5.2,z), v(-6,0,z), 1.1, 2.0, 0.07);
+// round skylight
+const sky = new T.Mesh(new T.CircleGeometry(1.6, 24), bright); sky.rotation.x = Math.PI/2; sky.position.set(0,8.98,3); scene.add(sky);
+for (let i = -2; i <= 2; i++) deco(i*0.6,8.9,3, 0.1,0.08,3.2, iron);
+shaft(v(0,8.8,3), v(0.5,0,2), 1.4, 2.6, 0.08);
+pool(0.5,2,3.6,3.6,0.6); pool(-6,5,3,3,0.35); pool(-6,-9,3,3,0.35); pool(0,-5.9,3.5,1.6,0.3);
+// iron balcony under the end window
+function railing(x0,x1,y,z) {
+  deco((x0+x1)/2, y+1, z, x1-x0, 0.09, 0.09, iron);
+  for (let x = x0; x <= x1; x += 0.7) deco(x, y+0.5, z, 0.06, 1, 0.06, iron);
+}
+deco(0,4.1,-13.4, 16,0.2,1.3, iron); railing(-8,8,4.2,-12.8);
+// iron stairs up the right wall
+for (let i = 0; i < 16; i++) {
+  const y = 0.3 + i*0.34, z = 10.5 - i*0.55;
+  deco(11.2, y, z, 1.6, 0.08, 0.4, iron);
+  deco(10.4, y+0.5, z, 0.06, 1, 0.06, iron);
+}
+for (const [x,y] of [[10.4,3.85],[10.4,2.85],[12,2.85]]) { const b = deco(x,y,6.4, 0.1,0.12,9.8, iron); b.rotation.x = 0.555; }
+// sagging cables and hanging lamps
+function cable(a,b,sag,r=0.035) {
+  const mid = new T.Vector3((a[0]+b[0])/2, (a[1]+b[1])/2 - sag, (a[2]+b[2])/2);
+  const curve = new T.QuadraticBezierCurve3(new T.Vector3(...a), mid, new T.Vector3(...b));
+  scene.add(new T.Mesh(new T.TubeGeometry(curve, 16, r, 5), boxMats.cable || (boxMats.cable = new T.MeshBasicMaterial({color: 0x07090a}))));
+}
+for (let i = 0; i < 14; i++) { const z = 10 - i*1.7; cable([-12, 7+(i%3)*0.6, z], [12, 7.5+(i%2), z-3+(i%5)], 1.2+(i%4)*0.5, 0.025+(i%3)*0.02); }
+for (const [x,y,z] of [[-3,5.5,4],[4,5,-2],[-5,6,-10],[2,6.2,8]]) {
+  cable([x,9,z], [x,y,z], 0, 0.02);
+  const hood = new T.Mesh(new T.ConeGeometry(0.45,0.4,10,1,true), mat(iron)); hood.position.set(x,y,z); scene.add(hood);
+}
+for (const l of lamps) ball(l.position.x, l.position.y, l.position.z, 0.09,0.09,0.09, 0xb8905a);
+// swinging lamps: the only warm light in the cold room
+const swingers = [[-2,6.5],[3,-8]].map(([x,z]) => {
+  const g = new T.Group(); g.position.set(x,9,z); scene.add(g);
+  deco(0,-2.5,0, 0.04,5,0.04, iron, g);
+  const hood = new T.Mesh(new T.ConeGeometry(0.6,0.5,10,1,true), mat(iron)); hood.position.y = -5; g.add(hood);
+  ball(0,-5.2,0, 0.12,0.12,0.12, 0xffd9a0, g);
+  const cone = new T.Mesh(new T.CylinderGeometry(0.3,1.8,3.8,16,1,true), additive(shaftTex, 0xffb060, 0.1)); cone.position.y = -7.1; g.add(cone);
+  return g;
+});
+// things left behind by someone far bigger
+function chair(x,z,turn) {
+  const g = new T.Group(); g.position.set(x,0,z); g.rotation.y = turn; scene.add(g);
+  for (const a of [-0.7,0.7]) for (const b of [-0.7,0.7]) deco(a,1.2,b, 0.18,2.4,0.18, DARK, g);
+  deco(0,2.45,0, 1.8,0.16,1.8, WOOD, g);
+  for (const a of [-0.75,0,0.75]) deco(a,4,-0.75, 0.16,3,0.14, DARK, g);
+  deco(0,5.4,-0.75, 1.8,0.4,0.18, WOOD, g);
+}
+chair(10,8,-2.2); chair(-10,-7,1.1);
+for (const [x,y,z] of [[-1,6.8,-1],[-0.4,6.2,-1.4],[1.2,7.1,-6],[5,6.4,3]]) {
+  cable([x,9,z], [x,y,z], 0, 0.01);
+  ball(x,y-0.2,z, 0.16,0.24,0.13, 0x2b2622); ball(x+0.1,y-0.4,z+0.12, 0.14,0.11,0.25, 0x2b2622);
+}
+// rubble and fallen planks
+for (let i = 0; i < 170; i++) {
+  const x = Math.random()*23 - 11.5, z = i % 2 ? Math.random()*12.5 - 0.5 : -Math.random()*8 - 5.5;
+  const k = 0.03 + Math.random()*0.09;
+  if (i % 9) { const m = ball(x, k*0.4, z, k*1.5, k*0.6, k, i % 3 ? iron : 0x56646a); m.rotation.y = Math.random()*3; }
+  else { const m = deco(x, 0.03, z, 1+Math.random(), 0.05, 0.16, DARK); m.rotation.y = Math.random()*3; }
+}
+for (const [x,y,z,t] of [[-5,4,11.95,0.08],[4,4.6,11.95,-0.12],[7,4,-13.95,0.1]]) {
+  const f = deco(x,y,z, 1.8,2.2,0.08, 0x5c3a24); f.rotation.z = t; const i = deco(x,y,z+(z>0?-0.06:0.06), 1.4,1.8,0.02, 0x39406b); i.rotation.z = t; }
+for (const [x,y,z] of [[-4.22,0.4,6.6],[-4.42,0.9,5.8],[-4.42,1.6,5.1]]) ball(x,y,z, 0.07,0.07,0.07, 0xd8b040);
+[0xd8503f,0x3f8fd8,0xe0b83a,0x55a860].forEach((c,i) => { const m = deco(-9+i*0.55, 0.22, 3+(i%2)*0.5, 0.44,0.44,0.44, c); m.rotation.y = i*0.7; });
+
+// ---------- key, rope, blocker ----------
+const key = new T.Group(); deco(0,0,0, 0.3,0.05,0.07, 0xffd040, key); deco(0.17,0,0, 0.09,0.16,0.06, 0xffd040, key);
+key.position.set(-6.3,2.4,6); scene.add(key);
+const rope = new T.Mesh(new T.TorusGeometry(0.2,0.06,8,16), mat(0xb89a62)); rope.position.set(5.0,0.5,4); rope.visible = false; scene.add(rope);
+const blocker = solid(0,0.8,-13.7, 2,1.6,0.5, 0x6a4a2a);
+let pushed = 0;
+
+// ---------- details ----------
+const blobTex = glowTex(g => { const gr = g.createRadialGradient(64,64,0,64,64,64); gr.addColorStop(0,'rgba(0,0,0,.75)'); gr.addColorStop(1,'rgba(0,0,0,0)'); g.fillStyle = gr; g.fillRect(0,0,128,128); });
+const blobMat = new T.MeshBasicMaterial({map: blobTex, transparent: true, depthWrite: false});
+for (const [x,z,w,d] of [[-6,6,4,4],[6,4,3.2,2.8],[9,0.5,3,2.6],[-9.5,-12,3,2.6],[10,8,3,3],[-10,-7,3,3],[-3,1.5,1.6,1.6],[3,0.6,1.3,1.3],[-7,0,2,2],[-6,-7.5,4,3.4],[7.5,-7.5,4,4]]) {
+  const m = new T.Mesh(new T.PlaneGeometry(w,d), blobMat); m.rotation.x = -Math.PI/2; m.position.set(x,0.012,z); scene.add(m);
+}
+// shelves of books, fallen paper, a tally scratched by someone who was here before
+for (const [x,z] of [[11.8,9],[11.8,-3],[-11.8,9]]) for (const y of [2.6,4]) {
+  deco(x,y,z, 0.4,0.08,2.4, DARK);
+  for (let i = 0; i < 9; i++) { const h = 0.4 + (i*7%5)*0.09; const bk = deco(x, y+h/2+0.04, z-1+i*0.23, 0.3,h,0.16, [0x55343a,0x56646a,0x6b5c4c][i%3]); if (i === 8) bk.rotation.x = 0.35; }
+}
+for (let i = 0; i < 24; i++) { const sheet = deco(Math.sin(i*7.3)*9, 0.015, i%2 ? 2+Math.sin(i*3.1)*3 : -8+Math.sin(i*5.7)*2, 0.3,0.008,0.42, 0x8e8d84); sheet.rotation.y = i*1.9; }
+for (let i = 0; i < 17; i++) { const n = deco(11.98, 1.1 + (i/5|0)*0, 6.2 + i*0.09 + (i/5|0)*0.15, 0.01, 0.35, 0.02, 0x8e8d84); if (i%5 === 4) { n.rotation.x = 1.1; n.position.z -= 0.2; } }
+// secret: a tiny nest behind the wardrobe
+for (let i = 0; i < 14; i++) { const a = i*0.45; const tw = deco(10.4+Math.cos(a)*0.45, 0.08, -7.5+Math.sin(a)*0.45, 0.4,0.06,0.06, 0x6b5c4c); tw.rotation.y = -a+1.57; }
+const secretGlow = ball(10.4,0.18,-7.5, 0.1,0.1,0.1, 0xffd9a0);
+
+// ---------- hands ----------
+const hands = [0,1].map(i => {
+  const g = new T.Group();
+  const FUR = 0x7a4a2a, PAD = 0xd9a882;
+  ball(0,0,0.01, 0.065,0.042,0.07, FUR, g); ball(0,-0.028,-0.005, 0.045,0.022,0.05, PAD, g);
+  for (const f of [-1,0,1]) ball(f*0.035,-0.008,-0.07, 0.018,0.018,0.04, PAD, g);
+  ball((i ? -1 : 1)*0.065,-0.01,-0.015, 0.035,0.018,0.018, PAD, g);
+  const arm = new T.Mesh(new T.CylinderGeometry(0.045,0.06,1,7).rotateX(Math.PI/2), mat(FUR));
+  arm.visible = false; scene.add(arm);
+  scene.add(g);
+  const c = renderer.xr.getController(i), grip = renderer.xr.getControllerGrip(i);
+  rig.add(c); rig.add(grip);
+  const h = {mesh: g, arm, grip, source: null, squeeze: false, prev: v()};
+  c.addEventListener('connected', e => h.source = e.data);
+  return h;
+});
+
+// ---------- HUD ----------
+function panel(w, h, px, py) {
+  const cv = document.createElement('canvas'); cv.width = px; cv.height = py;
+  const tex = new T.CanvasTexture(cv);
+  const m = new T.Mesh(new T.PlaneGeometry(w,h), new T.MeshBasicMaterial({map: tex, transparent: true, depthTest: false, fog: false}));
+  m.renderOrder = 10;
+  return {m, cv, tex, g: cv.getContext('2d')};
+}
+const hud = panel(0.9, 0.18, 1024, 205); hud.m.position.set(0,-0.3,-1); camera.add(hud.m);
+const meter = panel(0.14, 0.035, 256, 64); meter.m.position.set(0,0.08,0.03); meter.m.rotation.x = -1; hands[0].mesh.add(meter.m);
+let sayT = 0;
+function say(text, secs = 6) {
+  const g = hud.g; g.clearRect(0,0,1024,205);
+  g.fillStyle = 'rgba(0,0,0,.6)'; g.fillRect(0,0,1024,205);
+  g.fillStyle = '#eee6d0'; g.font = '40px system-ui'; g.textAlign = 'center';
+  const lines = ['']; for (const w of text.split(' ')) { if ((lines[lines.length-1] + w).length > 46) lines.push(''); lines[lines.length-1] += w + ' '; }
+  lines.forEach((l,i) => g.fillText(l, 512, 110 - (lines.length-1)*26 + i*52));
+  hud.tex.needsUpdate = true; hud.m.visible = true; sayT = secs;
+}
+function drawMeter(n) {
+  const g = meter.g; g.fillStyle = '#111'; g.fillRect(0,0,256,64);
+  g.fillStyle = n > 0.6 ? '#e04030' : n > 0.3 ? '#e0a030' : '#50a060'; g.fillRect(8,8,240*n,48);
+  meter.tex.needsUpdate = true;
+}
+const fadeMat = new T.MeshBasicMaterial({color: 0x000000, transparent: true, opacity: 0, side: T.BackSide, depthTest: false, fog: false});
+const fade = new T.Mesh(new T.SphereGeometry(0.2,12,8), fadeMat); fade.renderOrder = 9; camera.add(fade);
+
+// ---------- sound ----------
+let ac = null, analyser = null, micData = null;
+function place(node, p) {
+  const n = node.positionX ? node : null;
+  if (n) { n.positionX.value = p.x; n.positionY.value = p.y; n.positionZ.value = p.z; } else if (node.setPosition) node.setPosition(p.x,p.y,p.z);
+}
+function output(pos) {                      // where a sound plays from
+  if (!pos) return ac.destination;
+  const n = ac.createPanner(); n.panningModel = 'HRTF'; n.refDistance = 1.5; n.rolloffFactor = 1.1; place(n, pos); n.connect(ac.destination); return n;
+}
+function hear() {                           // move the listener with your head
+  if (!ac) return;
+  const l = ac.listener; camera.getWorldDirection(wp);
+  if (l.positionX) { place(l, headWorld); l.forwardX.value = wp.x || 0; l.forwardY.value = wp.y || 0; l.forwardZ.value = wp.z || -1; l.upY.value = 1; }
+  else if (l.setPosition) { l.setPosition(headWorld.x, headWorld.y, headWorld.z); l.setOrientation(wp.x, wp.y, wp.z, 0,1,0); }
+}
+function tone(freq, dur, type = 'sine', vol = 0.2, pos = null) {
+  if (!ac) return;
+  const o = ac.createOscillator(), g = ac.createGain(), t = ac.currentTime;
+  o.type = type; o.frequency.setValueAtTime(freq, t); o.frequency.exponentialRampToValueAtTime(freq*0.7, t+dur);
+  g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.001, t+dur);
+  o.connect(g); g.connect(output(pos)); o.start(t); o.stop(t+dur);
+}
+function thud(surface, vol, pos) {          // hand slaps sound different on wood, cloth and metal
+  if (!ac) return;
+  if (surface === 'iron') return tone(520, 0.35, 'triangle', vol, pos);
+  const n = ac.sampleRate*0.12|0, buf = ac.createBuffer(1, n, ac.sampleRate), d = buf.getChannelData(0);
+  for (let i = 0; i < n; i++) d[i] = (Math.random()*2-1) * Math.pow(1-i/n, 3);
+  const src = ac.createBufferSource(), f = ac.createBiquadFilter(), g = ac.createGain();
+  src.buffer = buf; f.type = 'lowpass'; f.frequency.value = surface === 'cloth' ? 260 : 1100; g.gain.value = vol*3;
+  src.connect(f); f.connect(g); g.connect(output(pos)); src.start();
+}
+const bell = () => [220,311,440,587].forEach(f => tone(f, 3.5, 'triangle', 0.18));
+const TUNE = [659,784,988,880,784,659,740,622];
+let note = 0, noteT = 3, beatT = 0;
+function dread(dt) {
+  swingers.forEach((g,i) => g.rotation.z = Math.sin(clock.elapsedTime*0.9 + i*2)*0.16);
+  if ((noteT -= dt) <= 0) {                       // a slow, out-of-tune music box
+    tone(TUNE[note % TUNE.length]*(0.98 + Math.random()*0.03), 1.6, 'sine', M.state === 'gone' ? 0.04 : 0.012);
+    note++; noteT = note % TUNE.length ? 0.75 + Math.random()*0.2 : 6;
+  }
+  const d = len(sub(M.pos, headWorld));
+  if (M.state !== 'gone' && d < 9 && (beatT -= dt) <= 0) {
+    beatT = 0.35 + d*0.08; tone(60, 0.14, 'sine', 0.35); setTimeout(() => tone(50, 0.12, 'sine', 0.25), 140);
+  }
+}
+let micPromise = null;
+function getMic() {
+  if (!document.getElementById('mic').checked) return Promise.resolve(null);
+  return micPromise || (micPromise = navigator.mediaDevices.getUserMedia({audio: {echoCancellation: true, noiseSuppression: true}})
+    .catch(() => { say('Microphone not allowed. The game still works.'); return null; }));
+}
+function startAudio() {
+  if (ac) return;
+  ac = new (window.AudioContext || window.webkitAudioContext)();
+  const o = ac.createOscillator(), g = ac.createGain(); o.frequency.value = 48; g.gain.value = 0.05; o.connect(g); g.connect(ac.destination); o.start();
+  getMic().then(s => {
+    if (!s) return;
+    analyser = ac.createAnalyser(); analyser.fftSize = 512; micData = new Uint8Array(512);
+    ac.createMediaStreamSource(s).connect(analyser);
+  });
+}
+
+// ---------- The Caretaker ----------
+const monster = new T.Group(); scene.add(monster);
+const skin = 0xcfc8bc, coat = 0x4a3526, black = 0x0b0807;
+const unlit = c => new T.MeshBasicMaterial({color: c});
+function bone(parent, x,y,z, length, r0, r1, color) {
+  const pivot = new T.Group(); pivot.position.set(x,y,z); parent.add(pivot);
+  const m = new T.Mesh(new T.CylinderGeometry(r0, r1, length, 7), mat(color)); m.position.y = -length/2; pivot.add(m);
+  ball(0,-length,0, r1*1.3,r1*1.3,r1*1.3, color, pivot);
+  return pivot;
+}
+const torso = new T.Group(); torso.position.y = 1.55; torso.rotation.x = 0.22; monster.add(torso);
+const chest = new T.Mesh(new T.CylinderGeometry(0.34,0.2,1.25,8), mat(coat)); chest.position.y = 0.62; chest.scale.z = 0.6; torso.add(chest);
+const skirt = new T.Mesh(new T.CylinderGeometry(0.22,0.44,0.95,9,1,true), new T.MeshLambertMaterial({color: coat, side: T.DoubleSide, map: tex.cloth}));
+skirt.position.y = -0.35; skirt.scale.z = 0.7; torso.add(skirt);
+ball(0,1.2,-0.03, 0.46,0.14,0.2, coat, torso);
+for (const s of [-1,1]) { const lapel = deco(s*0.1,0.95,0.2, 0.09,0.5,0.03, black, torso); lapel.rotation.z = s*0.3; }
+for (let i = 0; i < 4; i++) ball(0,0.75 - i*0.2,0.2 - i*0.015, 0.025,0.025,0.02, 0x9a7a3a, torso);
+const legs = [-1,1].map(s => { const hip = bone(monster, s*0.16,1.55,0, 0.8, 0.08,0.055, 0x231a14); hip.knee = bone(hip, 0,-0.8,0, 0.78, 0.055,0.035, 0x231a14);
+  ball(0,-0.78,0.1, 0.08,0.05,0.2, black, hip.knee); return hip; });
+const arms = [-1,1].map(s => {
+  const shoulder = bone(torso, s*0.42,1.2,0, 1.15, 0.085,0.05, coat); shoulder.rotation.z = s*0.12;
+  shoulder.elbow = bone(shoulder, 0,-1.15,0, 1.1, 0.05,0.03, skin);
+  ball(0,-1.18,0, 0.07,0.11,0.035, skin, shoulder.elbow);
+  shoulder.fingers = [-2,-1,0,1,2].map(f => { const a = bone(shoulder.elbow, f*0.03,-1.24,0, 0.24, 0.014,0.01, skin); a.rotation.z = f*0.12;
+    a.tip = bone(a, 0,-0.24,0, 0.2, 0.01,0.002, black); return a; });
+  return shoulder;
+});
+const mHead = new T.Group(); mHead.position.set(0,1.52,0.1); torso.add(mHead);
+bone(mHead, 0,0.02,-0.04, 0.3, 0.06,0.07, skin);
+const face = new T.Mesh(new T.IcosahedronGeometry(0.25,2), mat(skin)); face.scale.set(0.82,1.3,0.9); face.position.y = 0.16; mHead.add(face);
+for (const s of [-1,1]) {
+  ball(s*0.09,0.22,0.19, 0.075,0.09,0.05, 0x1a1210, mHead);
+  const glint = new T.Mesh(new T.SphereGeometry(0.012,6,6), unlit(0xfff2c0)); glint.position.set(s*0.085,0.22,0.245); mHead.add(glint);
+  const brow = deco(s*0.09,0.32,0.21, 0.14,0.03,0.05, 0x8d8a82, mHead); brow.rotation.z = s*0.35;
+}
+ball(0,0.13,0.23, 0.025,0.07,0.035, skin, mHead);
+const jaw = new T.Mesh(new T.SphereGeometry(0.07,10,8), unlit(black)); jaw.position.set(0,0,0.19); jaw.scale.set(1,0.35,0.5); mHead.add(jaw);
+for (let i = 0; i < 26; i++) { const a = Math.PI*(0.15 + 1.7*i/26) + Math.PI/2; const h = bone(mHead, Math.sin(a)*0.2, 0.4, Math.cos(a)*0.2, 0.2+(i%4)*0.07, 0.008,0.002, black); h.rotation.z = Math.sin(a)*0.15; }
+const cap = new T.Mesh(new T.CylinderGeometry(0.2,0.23,0.13,10), mat(coat)); cap.position.y = 0.48; mHead.add(cap);
+deco(0,0.43,0.2, 0.34,0.03,0.18, coat, mHead);
+monster.visible = false;
+const M = {state: 'gone', pos: v(), target: v(), t: 0, step: 0, ceiling: false, safe: 0};
+
+function appear(pos, state, ceiling) {
+  M.pos = {...pos}; M.state = state; M.ceiling = ceiling; M.t = 0; monster.visible = true;
+}
+function vanish() { M.state = 'gone'; monster.visible = false; }
+// ---------- players and shared state ----------
+// The host's headset runs the world and The Caretaker. Everyone else sends their pose and gets the state back.
+let noise = 0, net = null, myId = 'host', pendingNoise = null, pendingPush = 0;
+const flags = {pushed: 0};
+const remotes = {};                        // other players, by id
+const isHost = () => !net || net.host;
+let body = makeBody(checkpoints[0].spawn), cp = 0, dying = 0, ending = -1, intro = -1;
+let headWorld = v(0,1,9.5);
+const headLocal = v(0,1.6,0);
+
+function me() {
+  return {id: myId, head: headWorld, hands: body.hands.map(h => h.pos || v(0,-9,0)), grip: hands.map(h => !!h.squeeze),
+          active: renderer.xr.isPresenting && intro < 0 && dying <= 0};
+}
+const everyone = () => [me(), ...Object.values(remotes).filter(q => q.head).map(q => q)];
+const active = () => everyone().filter(q => q.active);
+
+function respawn() {
+  const s = checkpoints[cp].spawn;
+  body = makeBody(v(s.x - headLocal.x, s.y - (headLocal.y - 1.6), s.z - headLocal.z));
+  if (!net) { vanish(); noise = 0; }
+  M.safe = 3;
+}
+function die(msg) { if (dying > 0 || ending >= 0) return; dying = 2; say(msg, 3); tone(70, 1.5, 'sawtooth', 0.35); }
+
+const SFX = {
+  key: () => tone(880, 0.4), door: () => tone(140, 0.8, 'sawtooth', 0.2), rope: () => tone(440, 0.3), tie: () => tone(660, 0.5),
+  drum: p => tone(300, 0.5, 'square', 0.3, p), scrape: () => tone(1200, 1, 'sawtooth', 0.06), growl: () => tone(100, 1.6, 'sawtooth', 0.3),
+  check: () => { tone(523, 0.6); tone(784, 0.8); }, drag: () => tone(80, 0.2, 'sawtooth', 0.3)
+};
+// host: show a message and play a sound for everyone
+function announce(text, secs, sfx, pos) {
+  if (text) say(text, secs);
+  if (sfx) SFX[sfx](pos);
+  if (net && net.host) net.send({t: 'fx', text, secs, sfx, pos});
+}
+function makeNoise(pos, amount) {
+  if (!isHost()) { pendingNoise = {pos, amount: Math.min(1, amount + (pendingNoise ? pendingNoise.amount : 0))}; return; }
+  noise = Math.min(1, noise + amount);
+  if (M.state === 'gone') {
+    if (noise >= 0.9 && flags.keyBy && pos.z > -12) { appear(v(-10,0,pos.z), 'investigate', false); M.target = {...pos}; announce('Something heard you. Hide!', 4, 'growl'); }
+    return;
+  }
+  if (amount > 0.12 && M.state !== 'chase') { M.target = {...pos}; M.state = 'investigate'; M.t = 0; }
+}
+function hidden(p) {
+  const inWardrobe = p.x > 6.4 && p.x < 9 && p.z > -9 && p.z < -6 && p.y < 4;
+  const underTable = p.x > -7.5 && p.x < -4.5 && p.z > -8.7 && p.z < -6.3 && p.y < 1.2;
+  const underBed = Math.abs(p.x) < 2.5 && p.z > 5.5 && p.z < 10.5 && p.y < 1.6;
+  return inWardrobe || underTable || underBed;
+}
+const flatDist = p => Math.hypot(p.x - M.pos.x, p.z - M.pos.z);
+const caughtAt = {};                       // short grace period after being caught
+
+function think(dt) {                       // host only
+  if (M.state === 'gone') return;
+  M.t += dt; M.safe = Math.max(0, M.safe - dt);
+  // players it can notice, nearest first
+  const open = active().filter(q => !hidden(q.head) && q.head.z > -14).sort((a,b) => flatDist(a.head) - flatDist(b.head));
+  const near = open[0];
+  if (!M.ceiling && near && flatDist(near.head) < 4 && M.state !== 'chase' && M.safe === 0) { M.state = 'chase'; M.t = 0; announce('It sees you!', 2, 'growl'); }
+  if (M.ceiling && M.t > 6 && near && flatDist(near.head) < 6) { M.ceiling = false; M.state = 'chase'; M.safe = 1.5; announce('It dropped from the ceiling. Run!', 3, 'growl'); }
+  if (M.state === 'chase') {
+    if (near) M.target = {...near.head};
+    else if (active().length && active().every(q => q.head.z < -14)) return vanish();
+    else { M.state = 'investigate'; M.t = 0; }
+  }
+  const to = v(M.target.x - M.pos.x, 0, M.target.z - M.pos.z), L = len(to);
+  const speed = M.state === 'chase' ? 1.7 : M.ceiling ? 1.0 : 0.8;
+  M.moving = L > 0.3;
+  M.speed = speed;
+  if (M.moving) { M.pos = add(M.pos, mul(to, Math.min(1, speed*dt/L))); M.face = Math.atan2(to.x, to.z); }
+  else if (M.state === 'investigate' && M.t > 6) { M.state = 'leave'; M.target = v(-11, 0, M.pos.z); M.t = 0; }
+  else if (M.state === 'leave') return vanish();
+  if (M.ceiling && M.t > 14 && M.state !== 'chase') { announce('It has gone. For now.', 4); return vanish(); }
+  if (M.state === 'leave' && M.t > 20) return vanish();
+  M.climb = M.state === 'chase' && near ? Math.max(0, near.head.y - 2.3) : 0;
+
+  const now = clock.elapsedTime;
+  if (!M.ceiling && M.safe === 0) for (const q of open) {
+    if (flatDist(q.head) < 0.8 && q.head.y < M.climb + 3.2 && !(caughtAt[q.id] > now - 8)) {
+      caughtAt[q.id] = now;
+      if (q.id === myId) die('The Caretaker caught you.'); else net.sendTo(q.id, {t: 'die'});
+      if (net) { M.state = 'leave'; M.target = v(-11, 0, M.pos.z); M.t = 0; M.safe = 6; }
+      break;
+    }
+  }
+}
+let animT = 0;
+function showMonster(dt) {                 // everyone
+  monster.visible = M.state !== 'gone';
+  if (!monster.visible) return;
+  animT += dt;
+  const speed = M.speed || 1, chasing = M.state === 'chase', reach = chasing && flatDist(headWorld) < 1.8;
+  const t = animT*speed*3, amp = M.moving ? (chasing ? 0.65 : 0.4) : 0;
+  monster.position.set(M.pos.x, (M.ceiling ? 9 : M.climb || 0) + Math.abs(Math.sin(t))*amp*0.12, M.pos.z);
+  monster.rotation.set(0, M.face || 0, M.ceiling ? Math.PI : 0);
+  torso.rotation.x = M.ceiling ? 0.9 : chasing ? 0.55 : 0.22 + Math.sin(animT*1.6)*0.03;
+  torso.rotation.z = Math.sin(t)*amp*0.12;
+  legs.forEach((l,i) => { const w = Math.sin(t + i*Math.PI); l.rotation.x = w*amp; l.knee.rotation.x = Math.max(0,-Math.cos(t + i*Math.PI))*amp*1.6; });
+  arms.forEach((a,i) => {
+    const w = Math.sin(t + (1-i)*Math.PI);
+    a.rotation.x = reach ? -1.5 + Math.sin(animT*9+i)*0.2 : M.ceiling ? -1.1 + w*0.7 : w*amp - (chasing ? 0.6 : 0);
+    a.elbow.rotation.x = reach ? -0.15 : -0.25 - Math.max(0,w)*amp;
+    a.fingers.forEach((f,k) => { f.tip.rotation.x = -0.25 - Math.max(0, Math.sin(animT*(reach ? 10 : 2.5) + k))*0.5; });
+  });
+  // when it stops it listens: head twitching from side to side
+  mHead.rotation.y = M.moving ? 0 : Math.sin(animT*0.9)*1.1;
+  mHead.rotation.z = M.moving ? 0 : (Math.sin(animT*7) > 0.93 ? 0.5 : Math.sin(animT*1.3)*0.3);
+  jaw.scale.y = reach ? 1.5 : chasing ? 0.9 : 0.35;
+  M.step -= dt;
+  if (M.moving && M.step <= 0) { M.step = 1.4/speed; tone(55, 0.3, 'square', 0.25, M.pos); }
+}
+
+// ---------- game flow ----------
+function begin() {
+  startAudio(); respawn();
+  intro = 0; fadeMat.opacity = 1;
+  say('The Nest. Warm. Safe. Milo is falling asleep…', 4);
+  setTimeout(() => { bell(); say('A bell rings. The others are gone.', 4); }, 3500);
+}
+
+function world(dt) {                       // host only: puzzles and story, using every player
+  const list = active(), all = everyone();
+  const touch = (p, r) => { for (const q of list) for (let i = 0; i < 2; i++) if (len(sub(q.hands[i], p)) < r) return {id: q.id, i}; return null; };
+  const handOf = c => { const q = all.find(o => o.id === c.id); return q && q.hands[c.i]; };
+  // a carrier who leaves drops the item back where it was
+  if (flags.keyBy && !flags.open && !handOf(flags.keyBy)) flags.keyBy = null;
+  if (flags.ropeBy && !flags.tied && !handOf(flags.ropeBy)) flags.ropeBy = null;
+
+  if (!flags.keyBy) { const c = touch(v(-6.3,2.4,6), 0.3); if (c) { flags.keyBy = c; announce('The key! Open the cupboard with the gold handle.', 6, 'key'); } }
+  else if (!flags.open) {
+    if (len(sub(handOf(flags.keyBy), v(5.0,0.9,3.65))) < 0.4) { flags.open = true; makeNoise(v(5,1,4), 0.3); announce('A rope! Take it to the gold knob beside the broken floor.', 6, 'door'); }
+  } else if (!flags.ropeBy) { const c = touch(v(5.0,0.5,4), 0.4); if (c) { flags.ropeBy = c; announce('', 0, 'rope'); } }
+  else if (!flags.tied) {
+    if (touch(hook.position, 0.4) || len(sub(handOf(flags.ropeBy), v(1.6,1.3,-0.8))) < 0.4) { flags.tied = true; announce('Rope tied. Hold grip and go hand over hand. Do not fall.', 6, 'tie'); }
+  }
+  drums.forEach(d => {
+    d.cool -= dt;
+    const at = v(d.x, 0.125, d.z);
+    if (d.cool <= 0 && touch(at, 0.35)) { d.cool = 1; announce('', 0, 'drum', at); makeNoise(at, 0.7); }
+  });
+  if (!flags.heard && flags.pushed > 0.6) { flags.heard = true; appear(v(-10,0,-9), 'chase', false); M.safe = 0; announce('It heard that. Keep dragging!', 3, 'growl'); }
+  if (!flags.clear && flags.pushed >= 1.9) { flags.clear = true; announce('Go! Through the gap!', 3); }
+
+  if (!flags.seen && flags.tied && list.some(q => q.head.z < -5.5)) { flags.seen = true; appear(v(-9,0,-8), 'investigate', true); M.target = v(4,0,-7.5); announce('Scraping overhead. Hide in the wardrobe or under the table.', 6, 'scrape'); }
+  if (!flags.bed && list.some(q => q.head.y > 2.3 && q.head.z < -10.4 && q.head.z > -12.6)) { flags.bed = true; appear(v(0,0,-7), 'chase', false); M.safe = 2; announce('It is under the bed! Get across!', 3, 'growl'); }
+  if (flags.bed && !flags.clear && !flags.told && list.some(q => q.head.z < -12.7)) { flags.told = true; announce('The way out is blocked. Grip the crate and drag it to the right.', 6); }
+  checkpoints.forEach((c, i) => {
+    if (i > cp && list.some(q => Math.hypot(q.head.x - (c.x+0.9), q.head.z - c.z) < 3)) { cp = i; announce('Checkpoint.', 2, 'check'); }
+  });
+  if (!flags.ended && all.every(q => q.head.z < -22.5)) { flags.ended = true; vanish(); announce('Something slowly moves past, far above you…', 4, 'scrape'); }
+}
+
+// make the room match the shared flags (safe to run every frame)
+let ropeLine = null;
+function syncWorld() {
+  const all = everyone(), handOf = c => { const q = all.find(o => o.id === c.id); return q && q.hands[c.i]; };
+  const k = flags.keyBy && handOf(flags.keyBy), rp = flags.ropeBy && handOf(flags.ropeBy);
+  key.visible = !flags.open; if (k) key.position.set(k.x,k.y,k.z); else key.position.set(-6.3,2.4,6);
+  rope.visible = !!flags.open && !flags.tied; if (rp) rope.position.set(rp.x,rp.y,rp.z); else rope.position.set(5.0,0.5,4);
+  if (flags.open) { cupDoor.position.set(4.6,0.9,2.9); cupDoor.rotation.y = 1.4; }
+  if (flags.tied && !ropeLine) ropeLine = solid(1.6,1.2,-3, 0.09,0.09,4.6, 0x8e8d84);
+  const shift = Math.min(2, flags.pushed) - (blocker.min.x + 1);
+  if (Math.abs(shift) > 0.001) moveBox(blocker, shift, 0, 0);
+  checkpoints.forEach((c, i) => c.lamp.material.color.setHex(i <= cp ? (Math.random() < 0.04 ? 0x802020 : 0xff3030) : 0x551010));
+  if (flags.ended && ending < 0) ending = 0;
+}
+
+function interact(dt) {                    // everyone: dragging the crate and falling
+  hands.forEach((h, i) => {
+    const q = body.hands[i].pos;
+    const holding = !flags.clear && q && h.squeeze && sphereBox(q, 0.2, blocker);
+    const local = h.grip.position.x*Math.cos(rig.rotation.y) + h.grip.position.z*Math.sin(rig.rotation.y);
+    if (holding && h.wasHolding) {
+      const dx = Math.max(0, Math.min(0.04, local - h.lastX));
+      if (dx > 0.002) {
+        if (isHost()) flags.pushed += dx; else pendingPush += dx;
+        makeNoise(v(0,0,-13), dx*0.3); if (Math.random() < 0.1) SFX.drag();
+      }
+    }
+    h.lastX = local; h.wasHolding = holding;
+  });
+  if (!flags.secret && len(sub(headWorld, v(10.4,0.6,-7.5))) < 1.2) { flags.secret = true; say('A tiny nest. Another little monkey slept here.', 6); SFX.key(); }
+  if (headWorld.y < -1 && headWorld.z > -6) die('You fell through the floor.');
+}
+
+// ---------- multiplayer ----------
+let voicePeer = null;
+const calls = {}, voices = {};
+function addVoice(id, call) {
+  calls[id] = call;
+  call.on('stream', stream => {
+    const tag = new Audio(); tag.srcObject = stream; tag.muted = true; tag.play().catch(() => {});
+    voices[id] = {stream, tag, panner: null};
+  });
+  call.on('close', () => { delete calls[id]; delete voices[id]; });
+}
+function answerCalls(peer) {
+  voicePeer = peer;
+  peer.on('call', call => getMic().then(mine => { call.answer(mine || undefined); addVoice(call.peer === hostPeer ? 'host' : call.peer, call); }));
+}
+let hostPeer = null;
+// each pair of players makes one call; joiners ring the host and any joiner with a smaller id
+function voiceTick() {
+  if (!net || !voicePeer || !ac) return;
+  getMic().then(mine => {
+    if (!mine || net.host) return;
+    for (const id in remotes) if (!calls[id] && (id === 'host' || id < myId)) addVoice(id, voicePeer.call(id === 'host' ? hostPeer : id, mine));
+  });
+  for (const id in voices) {               // proximity: each voice comes from that player's head
+    const vo = voices[id], q = remotes[id];
+    if (!q || !q.head) continue;
+    if (!vo.panner) { vo.panner = output(q.head); ac.createMediaStreamSource(vo.stream).connect(vo.panner); }
+    place(vo.panner, q.head);
+  }
+}
+const MAX_PLAYERS = 4, PREFIX = 'thesmallones-';
+const status = text => document.getElementById('status').textContent = text;
+const COLOURS = [0x9a6a42, 0xc8b8a0, 0x55606a, 0xa85a38];
+
+function avatar(n) {
+  const fur = COLOURS[n % COLOURS.length], PAD = 0xd9a882;
+  const head = new T.Group(); scene.add(head);
+  ball(0,0,0, 0.17,0.16,0.16, fur, head); ball(0,-0.03,-0.11, 0.11,0.1,0.08, PAD, head);
+  for (const s of [-1,1]) { ball(s*0.18,0.02,0, 0.06,0.07,0.03, PAD, head); ball(s*0.05,0.03,-0.17, 0.022,0.026,0.015, 0x111111, head); }
+  const torso = ball(0,-9,0, 0.15,0.2,0.12, fur);
+  const mitts = [0,1].map(() => ball(0,-9,0, 0.07,0.05,0.08, fur));
+  const limbs = [0,1].map(() => { const m = new T.Mesh(new T.CylinderGeometry(0.045,0.06,1,7).rotateX(Math.PI/2), mat(fur)); scene.add(m); return m; });
+  return {head, torso, mitts, limbs, all: [head, torso, ...mitts, ...limbs]};
+}
+function drop(id) {
+  const q = remotes[id]; if (!q) return;
+  q.look.all.forEach(o => scene.remove(o)); delete remotes[id];
+}
+function setPose(id, d) {
+  let q = remotes[id];
+  if (!q) q = remotes[id] = {id, look: avatar(d.slot || 0)};
+  Object.assign(q, {head: d.head, hands: d.hands, grip: d.grip, active: d.active, yaw: d.yaw, slot: d.slot});
+}
+function showPlayers() {
+  for (const q of Object.values(remotes)) {
+    if (!q.head) continue;
+    const L = q.look, h = q.head, c = Math.cos(q.yaw), s = Math.sin(q.yaw);
+    L.head.position.set(h.x,h.y,h.z); L.head.rotation.set(0, q.yaw, 0);
+    L.torso.position.set(h.x, h.y-0.33, h.z);
+    q.hands.forEach((p, i) => {
+      const side = i ? 0.15 : -0.15, from = v(h.x + c*side, h.y - 0.24, h.z - s*side), m = L.limbs[i];
+      L.mitts[i].position.set(p.x,p.y,p.z);
+      m.position.set((from.x+p.x)/2, (from.y+p.y)/2, (from.z+p.z)/2);
+      m.scale.z = Math.max(0.05, len(sub(p, from))); m.lookAt(p.x,p.y,p.z);
+    });
+  }
+}
+let slot = 0, sendT = 0, faceYaw = 0;
+const pose = () => ({...me(), yaw: faceYaw, slot});
+
+function netTick(dt) {
+  if (!net || (sendT += dt) < 1/20) return;
+  sendT = 0;
+  voiceTick();
+  if (net.host) {
+    const players = {};
+    if (renderer.xr.isPresenting) players[myId] = pose();
+    for (const q of Object.values(remotes)) if (q.head) players[q.id] = {head: q.head, hands: q.hands, grip: q.grip, active: q.active, yaw: q.yaw, slot: q.slot};
+    net.send({t: 'state', players, flags, cp, noise, m: M});
+  } else if (renderer.xr.isPresenting) {
+    net.send({t: 'pose', p: pose(), noise: pendingNoise, push: pendingPush});
+    pendingNoise = null; pendingPush = 0;
+  }
+}
+
+function hostGame() {
+  const letters = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+  const code = [0,1,2,3,4].map(() => letters[Math.random()*letters.length|0]).join('');
+  const conns = {};
+  status('Making a room…');
+  const peer = new Peer(PREFIX + code);
+  answerCalls(peer);
+  peer.on('open', () => {
+    net = {host: true, send: m => Object.values(conns).forEach(c => c.open && c.send(m)), sendTo: (id, m) => conns[id] && conns[id].send(m)};
+    status('Room code: ' + code + '. Tell your friends, then tap Enter VR. Keep your headset on, because it runs the game.');
+  });
+  peer.on('connection', conn => {
+    conn.on('open', () => {
+      if (Object.keys(conns).length >= MAX_PLAYERS - 1) { conn.send({t: 'full'}); setTimeout(() => conn.close(), 500); return; }
+      const used = Object.values(conns).map(c => c.slot);
+      conn.slot = [1,2,3].find(n => !used.includes(n));
+      conns[conn.peer] = conn;
+      conn.send({t: 'welcome', id: conn.peer, slot: conn.slot});
+      say('A friend joined.', 3);
+    });
+    conn.on('data', m => {
+      if (!conns[conn.peer] || m.t !== 'pose') return;
+      setPose(conn.peer, {...m.p, slot: conn.slot});
+      if (m.noise) makeNoise(m.noise.pos, m.noise.amount);
+      if (m.push > 0 && !flags.clear) flags.pushed += Math.min(0.2, m.push);
+    });
+    conn.on('close', () => { delete conns[conn.peer]; drop(conn.peer); say('A friend left.', 3); });
+  });
+  peer.on('error', e => status('Connection problem (' + e.type + '). Reload and try again.'));
+}
+
+function joinGame(code) {
+  code = code.trim().toUpperCase();
+  if (code.length !== 5) return status('Type the 5-letter code your friend gave you.');
+  status('Joining…');
+  const peer = new Peer();
+  hostPeer = PREFIX + code; answerCalls(peer);
+  peer.on('open', () => {
+    const conn = peer.connect(PREFIX + code, {reliable: true});
+    conn.on('open', () => net = {host: false, send: m => conn.open && conn.send(m)});
+    conn.on('data', m => {
+      if (m.t === 'welcome') { myId = m.id; slot = m.slot; status('Joined room ' + code + '. Tap Enter VR.'); }
+      else if (m.t === 'full') status('That room is full.');
+      else if (m.t === 'fx') { if (m.text) say(m.text, m.secs); if (m.sfx) SFX[m.sfx](m.pos); }
+      else if (m.t === 'die') die('The Caretaker caught you.');
+      else if (m.t === 'state') {
+        for (const id in m.players) if (id !== myId) setPose(id, m.players[id]);
+        for (const id in remotes) if (!m.players[id]) drop(id);
+        Object.assign(flags, m.flags); cp = m.cp; noise = m.noise; Object.assign(M, m.m, {step: M.step});
+      }
+    });
+    conn.on('close', () => { status('The host left. Reload to join again.'); say('The host left the game.', 9999); });
+  });
+  peer.on('error', e => status(e.type === 'peer-unavailable' ? 'No room with that code. Check it and try again.' : 'Connection problem (' + e.type + '). Reload and try again.'));
+}
+function choose(start) {
+  if (typeof Peer === 'undefined') return status('Multiplayer could not load. Check your internet and reload.');
+  document.getElementById('room').style.display = 'none'; start();
+}
+document.getElementById('host').onclick = () => choose(hostGame);
+document.getElementById('join').onclick = () => { const c = document.getElementById('code').value; choose(() => joinGame(c)); };
+
+// ---------- performance: merge scenery that never moves ----------
+function mergeStatic() {
+  if (!Array.isArray(scene.children)) return;
+  const keep = new Set([blocker.mesh, cupDoor, rope, hook, secretGlow, ...drums.map(d => d.m), ...checkpoints.map(c => c.lamp), ...hands.map(h => h.arm)]);
+  const groups = new Map();
+  for (const m of scene.children) {
+    if (!m.isMesh || keep.has(m) || m.children.length || m.material.transparent) continue;
+    if (!groups.has(m.material)) groups.set(m.material, []);
+    groups.get(m.material).push(m);
+  }
+  for (const [material, list] of groups) {
+    if (list.length < 2) continue;
+    const data = {};
+    for (const m of list) {
+      m.updateMatrix();
+      const g = m.geometry.index ? m.geometry.toNonIndexed() : m.geometry.clone();
+      g.applyMatrix4(m.matrix);
+      for (const name of ['position','normal','uv','color']) if (g.attributes[name]) {
+        const out = data[name] || (data[name] = {size: g.attributes[name].itemSize, values: []});
+        for (const x of g.attributes[name].array) out.values.push(x);
+      }
+      scene.remove(m);
+    }
+    const merged = new T.BufferGeometry();
+    for (const name in data) merged.setAttribute(name, new T.Float32BufferAttribute(data[name].values, data[name].size));
+    scene.add(new T.Mesh(merged, material));
+  }
+}
+mergeStatic();
+
+// ---------- loop ----------
+const clock = new T.Clock();
+const keys = {}; let yaw = 0, pitch = 0, flatMode = false, turned = false, meterT = 0;
+const wp = new T.Vector3();
+function tick() {
+  const dt = Math.min(clock.getDelta(), 1/45) || 1/72;
+  const inVR = renderer.xr.isPresenting;
+  fan.rotation.y += dt*0.4;
+  dustPts.position.y = Math.sin(clock.elapsedTime*0.2)*0.3;
+  lamps.forEach(l => l.intensity = Math.random() < 0.02 ? 1.5 : 6);
+  if (sayT > 0 && (sayT -= dt) <= 0) hud.m.visible = false;
+  if (intro >= 0) {
+    intro += dt;
+    fadeMat.opacity = intro < 6 ? 1 : Math.max(0, 1 - (intro-6)/2);
+    if (intro > 8) { intro = -1; say('You are so small. Push the floor with your hands. Find the key on the tall table to your left.', 10); }
+  }
+  if (inVR) {
+    headLocal.x = camera.position.x; headLocal.y = camera.position.y; headLocal.z = camera.position.z;
+  }
+  const c = Math.cos(rig.rotation.y), s = Math.sin(rig.rotation.y);
+  const turnLocal = p => v(p.x*c + p.z*s, p.y, -p.x*s + p.z*c);
+  const head = turnLocal(headLocal);
+
+  if (inVR && intro < 0 && dying <= 0 && ending < 0) {
+    const grips = hands.map(h => {
+      const b = h.source && h.source.gamepad && h.source.gamepad.buttons;
+      h.squeeze = !!(b && ((b[1] && b[1].pressed) || (b[0] && b[0].pressed)));
+      return h.squeeze;
+    });
+    const locals = hands.map(h => turnLocal(h.grip.position));
+    const slaps = stepBody(body, head, locals, grips, dt, boxes);
+    slaps.forEach((sp, i) => { if (sp > 1.5) { const b = body.hands[i].box; thud(b && b.surface, Math.min(0.2, sp*0.05), body.hands[i].pos); if (sp > 2.6) makeNoise(body.hands[i].pos, (sp-2.4)*0.12); } });
+    hands.forEach((h, i) => { const q = body.hands[i].pos; h.mesh.position.set(q.x,q.y,q.z); h.grip.getWorldQuaternion(h.mesh.quaternion); });
+    // snap turn around the head
+    const rs = hands.find(h => h.source && h.source.handedness === 'right');
+    const ax = rs && rs.source.gamepad ? (rs.source.gamepad.axes[2] || 0) : 0;
+    if (Math.abs(ax) > 0.7 && !turned) {
+      turned = true; const before = add(body.rig, head);
+      rig.rotation.y -= Math.sign(ax)*Math.PI/6;
+      const c2 = Math.cos(rig.rotation.y), s2 = Math.sin(rig.rotation.y);
+      const after = v(headLocal.x*c2 + headLocal.z*s2, headLocal.y, -headLocal.x*s2 + headLocal.z*c2);
+      body.rig = sub(before, after); body.hands.forEach(h => { h.anchor = null; h.pos = null; });
+    } else if (Math.abs(ax) < 0.3) turned = false;
+  }
+  if (flatMode) {
+    const f = (keys.KeyW?1:0) - (keys.KeyS?1:0), r = (keys.KeyD?1:0) - (keys.KeyA?1:0);
+    body.rig.x += (-Math.sin(yaw)*f + Math.cos(yaw)*r)*3*dt;
+    body.rig.z += (-Math.cos(yaw)*f - Math.sin(yaw)*r)*3*dt;
+    camera.position.set(0,1.6,0); camera.rotation.set(pitch, yaw, 0, 'YXZ');
+    headLocal.x = 0; headLocal.y = 1.6; headLocal.z = 0;
+  }
+  rig.position.set(body.rig.x, body.rig.y, body.rig.z);
+  rig.updateMatrixWorld(true);
+  camera.getWorldPosition(wp); headWorld = v(wp.x, wp.y, wp.z);
+  if (flatMode) headWorld = add(body.rig, v(0,1.6,0));
+
+  camera.getWorldDirection(wp);
+  faceYaw = Math.atan2(-wp.x, -wp.z) || 0;
+  if (dying > 0) { dying -= dt; fadeMat.opacity = Math.min(1, (2-dying)*1.5); if (dying <= 0) { respawn(); fadeMat.opacity = 0; } }
+  else if (ending >= 0) {
+    ending += dt;
+    if (ending > 5) { fadeMat.opacity = Math.min(0.92, (ending-5)/2); if (!flags.shown) { flags.shown = true; say('CHAPTER 1 COMPLETE. The Bedroom. Somewhere below, something is waiting.', 9999); } }
+  } else if (inVR && intro < 0) interact(dt);
+  if (inVR && ending < 0 && isHost()) { world(dt); think(dt); }
+  syncWorld(); showMonster(dt); showPlayers(); netTick(dt);
+
+  if (analyser) {
+    analyser.getByteTimeDomainData(micData);
+    let sum = 0; for (const x of micData) sum += ((x-128)/128)**2;
+    const rms = Math.sqrt(sum/micData.length);
+    if (rms > 0.12 && intro < 0) makeNoise(headWorld, rms*dt*3);
+  }
+  noise = Math.max(0, noise - dt*0.25);
+  dread(dt); hear();
+  // stretchy arms from the shoulders to the hands
+  camera.getWorldDirection(wp);
+  const fl = Math.hypot(wp.x, wp.z) || 1, rx = -wp.z/fl, rz = wp.x/fl;
+  hands.forEach((h, i) => {
+    const side = i ? 0.17 : -0.17, q = h.mesh.position;
+    const from = v(headWorld.x + rx*side, headWorld.y - 0.24, headWorld.z + rz*side);
+    h.arm.visible = inVR;
+    h.arm.position.set((from.x+q.x)/2, (from.y+q.y)/2, (from.z+q.z)/2);
+    h.arm.scale.z = Math.max(0.05, len(sub(q, from)));
+    h.arm.lookAt(q.x, q.y, q.z);
+  });
+  if ((meterT += dt) > 0.1) { meterT = 0; drawMeter(noise); }
+  renderer.render(scene, camera);
+}
+renderer.setAnimationLoop(tick);
+
+// ---------- menu ----------
+const ui = document.getElementById('ui'), vrBtn = document.getElementById('vr');
+(navigator.xr ? navigator.xr.isSessionSupported('immersive-vr') : Promise.resolve(false)).then(ok => {
+  vrBtn.disabled = !ok;
+  vrBtn.textContent = ok ? 'Enter VR' : 'No VR headset found';
+});
+vrBtn.onclick = async () => {
+  const session = await navigator.xr.requestSession('immersive-vr', {requiredFeatures: ['local-floor']});
+  flatMode = false; rig.rotation.y = 0; camera.rotation.set(0,0,0);
+  await renderer.xr.setSession(session);
+  ui.style.display = 'none';
+  session.addEventListener('end', () => ui.style.display = 'flex');
+  setTimeout(begin, 500);
+};
+document.getElementById('flat').onclick = () => { flatMode = true; ui.style.display = 'none'; fadeMat.opacity = 0; };
+addEventListener('keydown', e => keys[e.code] = true);
+addEventListener('keyup', e => keys[e.code] = false);
+addEventListener('pointermove', e => { if (flatMode && e.buttons) { yaw -= e.movementX*0.004; pitch = Math.max(-1.4, Math.min(1.4, pitch - e.movementY*0.004)); } });
+addEventListener('resize', () => { camera.aspect = innerWidth/innerHeight; camera.updateProjectionMatrix(); renderer.setSize(innerWidth, innerHeight); });
+</script>
+</body>
+</html>
